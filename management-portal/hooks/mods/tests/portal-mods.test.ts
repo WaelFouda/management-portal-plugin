@@ -64,6 +64,14 @@ const SUBTASKS: Record<string, string> = {
   ].join('\n'),
 }
 
+/** What the 2026-12 server answers for list_subtasks(parent_task_id, parent_task_ids): a head, then each
+ *  parent's single answer (the server's own "No subtasks found" form), blank-line separated. */
+function batchText(ids: string[]): string {
+  const parents = [...new Set(ids.filter(Boolean))]
+  return [`Subtasks for ${parents.length} parent task(s):`, ...parents.map((p) => SUBTASKS[p] ?? `No subtasks found for task ${p}.`)].join('\n\n')
+}
+const TASK_IDS = ['66666666-6666-4666-8666-666666666666', '77777777-7777-4777-8777-777777777777', '88888888-8888-4888-8888-888888888888']
+
 const COMMAND_FILES: Record<string, string> = {
   'portal-continue.md': '---\ndescription: Resume the autonomous run and keep going — no confirmation between phases.\nargument-hint: "[run id or project name]"\n---\nbody',
   'portal-project.md': '---\ndescription: Start a disciplined, autonomous portal run for a client + project.\nargument-hint: "<client> <project> [scope notes]"\n---\nbody',
@@ -85,6 +93,8 @@ type World = {
 function world(on: any, canon: unknown, o: {
   tools?: { name: string; description: string; mcp: boolean }[]; breakdown?: { name: string; serverName: string; tokens: number; isLoaded: boolean }[]
   servers?: string[]; messages?: () => string; surfaces?: string[]; commandRuns?: boolean
+  /** 1.9.7: the server answers list_subtasks(parent_task_ids) in one batch; 'fails' = that call errors. */
+  batch?: boolean | 'fails'
 } = {}): World {
   const w: World = { agents: [], store: {}, statuses: [], submitted: [], toasts: [], filled: [], mcp: [], proc: [], ran: [], dms: 'conversation_id | unread | last_read_at | participants\n---' }
   const servers = o.servers ?? [SERVER]
@@ -129,7 +139,10 @@ function world(on: any, canon: unknown, o: {
   on('mcp.call', ($: any, e: any) => {
     if (!servers.includes(e.server)) throw new Error(`no MCP server named ${e.server}`)
     w.mcp.push({ server: e.server, tool: e.tool, args: e.args })
+    const many = e.tool === 'list_subtasks' && Array.isArray(e.args.parent_task_ids)
+    if (many && o.batch === 'fails') return { value: { content: [{ type: 'text', text: 'Error executing list_subtasks: APIError: boom' }], isError: true } }
     const text = e.tool === 'get_proposal_detail' ? PROPOSAL : e.tool === 'list_tasks' ? TASKS
+      : many && o.batch ? batchText([e.args.parent_task_id, ...e.args.parent_task_ids])
       : e.tool === 'list_subtasks' ? (SUBTASKS[e.args.parent_task_id] ?? `Found 0 subtask(s) for task ${e.args.parent_task_id}:`)
       : e.tool === 'read_channel_messages' ? (o.messages ? o.messages() : 'No messages found in this channel.')
       : e.tool === 'read_dm_conversations' ? w.dms
@@ -634,5 +647,219 @@ describe('command launcher', () => {
     expect(await ui.find({ type: 'Button', key: 'cmd-channel-join' })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'cmd-portal-continue' })).toBeUndefined()
     await ui.unmount()
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// 1.9.7 — the same cockpit, band, notifications and wake-up from far fewer portal reads.
+// ---------------------------------------------------------------------------------------------
+
+const planReads = (w: World) => w.mcp.filter((c) => c.tool === 'get_proposal_detail').length
+const subtaskCalls = (w: World) => w.mcp.filter((c) => c.tool === 'list_subtasks')
+const stubTurns = (on: any) => {
+  on('turn.start', ($: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', ($: any, e: any) => ({ text: e.answer }))
+}
+const portalWrite = (tool: string, n = 0) => ({ tool_name: `mcp__${SERVER}__${tool}`, tool_input: { project_id: PROJECT },
+  tool_response: [{ type: 'text', text: '✅ done' }], tool_use_id: `tu-${tool}-${n}`, mcp_server: { name: SERVER, source: 'plugin' } }) as any
+
+describe('1.9.7 batched subtask read', () => {
+  test('a plan refresh reads every task\'s subtasks in ONE list_subtasks call on a server that has the batch form', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    const w = world(on, CANON, { batch: true })
+    await start($, clock)
+    expect(planReads(w)).toBe(1)
+    const sub = subtaskCalls(w)
+    expect(sub.length).toBe(1)
+    expect(sub[0]!.args.parent_task_id).toBe(TASK_IDS[0])
+    expect(sub[0]!.args.parent_task_ids).toEqual(TASK_IDS)
+    // 3 portal calls for the whole plan (1.9.6: 2 + one per task).
+    expect(w.mcp.length).toBe(3)
+    const ui: any = await $.ui.mount(PANE('terminal'))
+    expect(await ui.find({ type: 'Text', text: /tasks 1\/3 · subtasks 1\/2 · hours 10\/20/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /◐ Ego delegation · in_review · 5h · \$200 · subtasks 1\/2/ })).toBeDefined()
+    await ui.press({ key: 'showdone' })
+    expect(await ui.find({ type: 'Text', text: /✓ Delegation bridge/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /○ Spoken progress/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('an older server ignores parent_task_ids: its answer is kept for the first task, the rest are read one by one — the same plan', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    const w = world(on, CANON) // the 1.9.6-era server: answers parent_task_id alone
+    await start($, clock)
+    const sub = subtaskCalls(w)
+    expect(sub.length).toBe(3)
+    expect(sub[0]!.args.parent_task_ids).toEqual(TASK_IDS)
+    expect(sub.slice(1).map((c) => c.args.parent_task_id).sort()).toEqual(TASK_IDS.slice(1))
+    expect(sub.slice(1).every((c) => c.args.parent_task_ids === undefined)).toBe(true)
+    const ui: any = await $.ui.mount(PANE('terminal'))
+    expect(await ui.find({ type: 'Text', text: /tasks 1\/3 · subtasks 1\/2 · hours 10\/20/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /◐ Ego delegation · in_review · 5h · \$200 · subtasks 1\/2/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('a batch call that errors falls back to one read per task, the first included', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    const w = world(on, CANON, { batch: 'fails' })
+    await start($, clock)
+    const single = subtaskCalls(w).filter((c) => c.args.parent_task_ids === undefined)
+    expect(single.map((c) => c.args.parent_task_id).sort()).toEqual(TASK_IDS)
+    const ui: any = await $.ui.mount(PANE('terminal'))
+    expect(await ui.find({ type: 'Text', text: /subtasks 1\/2/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('a batch answer Claude itself read fills every task it names', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    const w = world(on, CANON, { servers: [] }) // the mod cannot reach a server; it learns from Claude's reads
+    await start($, clock)
+    for (const [tool, text] of [['get_proposal_detail', PROPOSAL], ['list_tasks', TASKS], ['list_subtasks', batchText(TASK_IDS)]] as const) {
+      await $.classic.PostToolUse({ tool_name: `mcp__${SERVER}__${tool}`, tool_input: { project_id: PROJECT, parent_task_id: TASK_IDS[0], parent_task_ids: TASK_IDS },
+        tool_response: [{ type: 'text', text }], tool_use_id: 'tu-' + tool, mcp_server: { name: SERVER, source: 'plugin' } } as any)
+    }
+    await clock.settle()
+    expect(w.mcp.length).toBe(0)
+    const ui: any = await $.ui.mount(PANE('terminal'))
+    expect(await ui.find({ type: 'Text', text: /subtasks 1\/2/ })).toBeDefined()
+    await ui.unmount()
+  })
+})
+
+describe('1.9.7 when the plan is read', () => {
+  test('a plan write re-reads the plan ~1.5 s later; a burst is coalesced but its last write is always read; a board write is not a plan write', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    const w = world(on, CANON, { batch: true })
+    await start($, clock)
+    let reads = planReads(w)
+    await $.classic.PostToolUse(portalWrite('create_subtask'))
+    await clock.advance(1000)
+    expect(planReads(w)).toBe(reads)
+    await clock.advance(1000)
+    expect(planReads(w)).toBe(reads + 1)
+    // A burst: a write every second for 8 s.
+    reads = planReads(w)
+    for (let i = 0; i < 8; i++) { await $.classic.PostToolUse(portalWrite('update_task', i)); await clock.advance(1000) }
+    const atLastWrite = planReads(w)
+    await clock.advance(12_000)
+    expect(planReads(w)).toBeGreaterThan(atLastWrite) // a read that starts after the last write
+    expect(planReads(w) - reads).toBeLessThanOrEqual(2) // 1.9.6: one per write (8)
+    // Board blocks do not move the plan.
+    reads = planReads(w)
+    for (let i = 0; i < 5; i++) { await $.classic.PostToolUse(portalWrite('create_board_block', i)); await clock.advance(1000) }
+    await clock.advance(15_000)
+    expect(planReads(w)).toBe(reads)
+  })
+
+  test('idle: the plan is read every 30 minutes, not every 2; a running turn reads it every 2 minutes, as before', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    stubTurns(on)
+    const w = world(on, QUIET, { batch: true })
+    await start($, clock)
+    // Settle into idle (no turn, no prompt for 10 minutes), then measure two idle hours.
+    await clock.advance(10 * 60_000)
+    let reads = planReads(w)
+    await clock.advance(60 * 60_000)
+    const idlePerHour = planReads(w) - reads
+    expect(idlePerHour).toBe(2) // 1.9.6: 30 an hour
+    // A turn that runs on (an autonomous run): every 2 minutes, as 1.9.6.
+    await $.turn.start({ text: 'go', turnId: 'turn-1' } as any)
+    await clock.settle()
+    reads = planReads(w)
+    await clock.advance(30 * 60_000)
+    const activePerHour = (planReads(w) - reads) * 2
+    expect(activePerHour).toBeGreaterThanOrEqual(28)
+    expect(activePerHour).toBeLessThanOrEqual(32)
+    console.log(`[1.9.7 measured] plan refreshes per hour: idle ${idlePerHour}, active ${activePerHour}; portal calls per refresh ${w.mcp.filter((c) => c.tool !== 'read_dm_conversations' && c.tool !== 'read_inbox' && c.tool !== 'list_scheduling_requests').length / planReads(w)}`)
+  })
+
+  test('coming back: a turn start re-reads a stale plan and the notifications an idle session skipped; a focused cockpit re-reads a stale plan', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    stubTurns(on)
+    const w = world(on, QUIET, { batch: true })
+    await start($, clock)
+    await clock.advance(10 * 60_000 + 5 * 60_000) // idle, between two idle reads
+    const reads = planReads(w)
+    const dms = w.mcp.filter((c) => c.tool === 'read_dm_conversations').length
+    await $.turn.start({ text: 'hello', turnId: 'turn-2' } as any)
+    await clock.settle()
+    expect(planReads(w)).toBe(reads + 1)
+    expect(w.mcp.filter((c) => c.tool === 'read_dm_conversations').length).toBe(dms + 1)
+    await $.turn.complete({ turnId: 'turn-2', reason: 'answer', answer: 'hi', durationMs: 5, isAborted: false } as any)
+    await clock.advance(10 * 60_000 + 5 * 60_000) // idle again (the last 2-minute read was ~5 minutes ago)
+    // Unfocused, the pane draws what it has; focused, a stale plan is read again (once).
+    const before = planReads(w)
+    let ui: any = await $.ui.mount({ ...PANE('desktop'), props: { ...PANE('desktop').props, isFocused: false } })
+    await clock.advance(50)
+    await ui.unmount()
+    expect(planReads(w)).toBe(before)
+    ui = await $.ui.mount(PANE('desktop'))
+    await clock.advance(50)
+    await ui.unmount()
+    ui = await $.ui.mount(PANE('desktop'))
+    await clock.advance(50)
+    await ui.unmount()
+    expect(planReads(w)).toBe(before + 1)
+  })
+
+  test('the idle-run nudge still fires on an idle run, and reads the plan first', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    const w = world(on, QUIET, { batch: true })
+    on('ui.render', () => ({ type: 'engine', ref: 0 } as any))
+    await start($, clock)
+    await $.classic.UserPromptSubmit({ prompt: '/portal-continue r-ecfd1cb2' } as any)
+    const reads = planReads(w)
+    await clock.advance(10 * 60_000 + 30_000)
+    expect(w.toasts.some((t) => /Portal run idle 10 min/.test(t))).toBe(true)
+    expect(planReads(w)).toBeGreaterThan(reads)
+    await clock.advance(60_000)
+    expect(w.submitted.length).toBe(1)
+    expect(w.submitted[0]).toContain('Continue the run')
+  })
+})
+
+describe('1.9.7 notifications and Team Chat wake-up while idle', () => {
+  test('notifications: every 9 minutes while idle (3 while active), and a DM that arrives while idle still toasts', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    const w = world(on, QUIET, { batch: true })
+    await start($, clock)
+    await clock.advance(20_000) // the silent baseline
+    await clock.advance(10 * 60_000) // idle from here
+    const polls = () => w.mcp.filter((c) => c.tool === 'read_dm_conversations').length
+    let n = polls()
+    await clock.advance(60 * 60_000)
+    const idlePerHour = polls() - n
+    expect(idlePerHour).toBeGreaterThanOrEqual(6)
+    expect(idlePerHour).toBeLessThanOrEqual(7) // 1.9.6: 20 an hour
+    w.dms += '\n2816bc48-db48-492d-af4a-3b365260db85 | 2 | never | Alex Rivera'
+    n = polls()
+    await clock.advance(9 * 60_000 + 3 * 60_000)
+    expect(w.toasts.some((t) => t === '2 unread DMs from Alex Rivera')).toBe(true)
+    console.log(`[1.9.7 measured] notification polls per hour while idle: ${idlePerHour} (each is 3 portal calls)`)
+  })
+
+  test('Team Chat: an idle session on a quiet channel polls every 90 s instead of 45, still wakes on an @-mention, then polls every 45 s again', async ($, on) => {
+    const clock = mock.clock(on, { now: T0 })
+    const CH = '99999999-9999-4999-8999-999999999999'
+    let text = 'Coordinator (2026-10-06 10:00:00) [id=m1 | sender_id=u1 | author_kind=agent]: hello all'
+    const w = world(on, QUIET, { batch: true, messages: () => text })
+    await start($, clock)
+    await $.classic.PostToolUse({ tool_name: `mcp__${SERVER}__start_watching_channel`,
+      tool_input: { channel_id: CH, as_agent: 'builder' }, tool_response: 'ok', tool_use_id: 'tu-w' } as any)
+    const polls = () => w.mcp.filter((c) => c.tool === 'read_channel_messages').length
+    await clock.advance(40 * 60_000) // the session idles, the channel stays quiet
+    let n = polls()
+    await clock.advance(30 * 60_000)
+    const quietPerHalfHour = polls() - n
+    expect(quietPerHalfHour).toBeGreaterThanOrEqual(19)
+    expect(quietPerHalfHour).toBeLessThanOrEqual(21) // 1.9.6: 40
+    text += '\nCoordinator (2026-10-06 11:00:00) [id=m2 | sender_id=u1 | author_kind=agent]: @builder please take M3'
+    await clock.advance(90_000)
+    expect(w.submitted.length).toBe(1)
+    expect(w.submitted[0]).toContain('message id m2')
+    n = polls()
+    await clock.advance(9 * 60_000)
+    expect(polls() - n).toBeGreaterThanOrEqual(11) // busy channel: every 45 s again
+    console.log(`[1.9.7 measured] Team Chat polls per hour, idle session on a quiet channel: ${quietPerHalfHour * 2} (1.9.6: 80)`)
   })
 })

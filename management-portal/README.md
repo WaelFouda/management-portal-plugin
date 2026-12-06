@@ -351,7 +351,7 @@ have answered — it never sits in the path that decides a call.
 | **`/portal-cockpit`** | a pane | The active run, its tree counts, armed vs stood-down gates (with why), what is owed now and the call that settles it, the proposal's phases → milestones with progress, and the project's tasks. Buttons: Refresh, Cards on/off, Chat wake on/off, Close. Subcommands: `/portal-cockpit rich|band|watch on|off`, `/portal-cockpit watch <channel_id> <agent>`, `/portal-cockpit unwatch`. |
 | **Gate band** | above the prompt, only while something is owed | Names the owed read-backs (or a journal entry owed since the last phase boundary) and the settling call. Its button **submits a prompt asking Claude to run that read** — the mod never runs it itself, because a mod-made MCP call is not a model tool call and could not settle a gate. |
 | **Result cards** | in the transcript | Portal results (`list_tasks`, `list_subtasks`, `get_proposal_detail`, `list_milestones`, flow listings, `read_channel_messages`, `bulk`, generic `Found N …` listings) drawn as a compact card/table; **`raw`** on any card shows the engine's own row. Anything the mod cannot parse is drawn exactly as before. |
-| **Team Chat wake-up** | toast + a new turn | Once this session calls `start_watching_channel`/`await_my_turn` (or you run `/portal-cockpit watch …`), a timer reads that channel every 45 s; when a **new** message `@`-addresses this agent (or `@all`), it toasts and submits a prompt telling Claude to read the policy and the messages and answer. |
+| **Team Chat wake-up** | toast + a new turn | Once this session calls `start_watching_channel`/`await_my_turn` (or you run `/portal-cockpit watch …`), a timer reads that channel every 45 s (every 90 s once the session is idle and the channel has been quiet for 30 minutes — 1.9.7); when a **new** message `@`-addresses this agent (or `@all`), it toasts and submits a prompt telling Claude to read the policy and the messages and answer. |
 
 **The Team Chat wake-up does not replace the `team-chat-watcher` subagent.** It is a latency aid inside an
 open interactive session. It does **not** perform `await_my_turn`, so the server roster does not count it
@@ -382,24 +382,48 @@ And when the mod cannot call any server itself, the cockpit fills from the porta
 
 | What | Where | What it does |
 |---|---|---|
-| **Run cockpit** (`/portal-cockpit [project-id]`) | a pane; opens by itself on a wide Desktop window when a run has a project | Tabs **Plan · Commands · Gates · Graph · Board · Settings**. **Plan:** the proposal's phases → milestones → tasks → subtasks with **progress bars** (one SVG chart on the Desktop, text bars `███▒▒░░` in the terminal: done, in review, remaining), the **current phase** highlighted, deadlines and **OVERDUE**, **hours and cost delivered vs planned**, **Remaining** and **Completed** lists, what the canon owes and which gates are stood down. Refreshes every 2 min and after each portal write. |
+| **Run cockpit** (`/portal-cockpit [project-id]`) | a pane; opens by itself on a wide Desktop window when a run has a project | Tabs **Plan · Commands · Gates · Graph · Board · Settings**. **Plan:** the proposal's phases → milestones → tasks → subtasks with **progress bars** (one SVG chart on the Desktop, text bars `███▒▒░░` in the terminal: done, in review, remaining), the **current phase** highlighted, deadlines and **OVERDUE**, **hours and cost delivered vs planned**, **Remaining** and **Completed** lists, what the canon owes and which gates are stood down. Refreshes after each plan write, every 2 min while the session is active, when a turn starts or the pane is focused with a plan older than 2 min, and every 30 min while idle (1.9.7, *When the mod reads the portal* below). |
 | **Status line** | under the prompt | `<run> RUN · <project> · phase n/N · ██▒▒░░ 62% · gates 14/15 armed (1 stood down) · owes 2 read-backs`. |
 | **Gate control panel** (`/portal-gates`) | the Gates tab | Every gate (from `canon-gate.js doctor`) ARMED or STOOD DOWN; **Stand down** (a reason is required) / **Re-arm** / **Re-arm all** run `canon-gate.js stand-down|re-arm` exactly as `/portal-stand-down` and `/portal-rearm` do — only when you press. |
 | **Command launcher** (`/portal-commands`) | the Commands tab | A button for **every command in `commands/*.md`** (read at run time, so new commands appear by themselves) plus the mod's own; the frontmatter `description` beside each, and the full usage of the command under the pointer in a fixed detail area under the list (1.9.1: no floating card, so nothing overlaps). A command whose `argument-hint` has `<required>` arguments asks for them first; optional ones have a `…` button. **Choose commands…** picks which show and saves them as a **named preset** (built in: *Run*, *Team Chat*, *All*); presets and the active one persist in `$.store`. When the engine will not run a command from a mod, it is placed in the prompt box for Enter. |
 | **Band** | above the prompt | What is owed now (button: ask Claude to run the settling read), the **idle-run countdown** (*Continue now* / *Not now*), and the **timer** on the current task (*Start timer* / *Stop timer*). |
 | **Cards** | in the transcript | As 1.8.0, plus a **progress bar**, status colours, and cards for `read_board`, `interpret_knowledge_graph`, `read_inbox` and `read_dm_conversations`; once Claude has used the Desktop connector its rows get cards too. `open in HelmOS` links appear when you set the web address (`/portal-cockpit url https://…`). |
 | **Board preview / Graph panel** | Board and Graph tabs | The last `create_board`/`read_board` as a block tree; the last `interpret_knowledge_graph` as **hubs, gaps (close in meaning, no edge), bridges, communities, isolated nodes**, with buttons that ask Claude to interpret the project's graph or act on the gaps. |
-| **Notifications** | toasts | Every 3 min: new unread DMs, unread inbox mail, scheduling approvals waiting, tasks due today or overdue — names and subjects only, never a message body. The first poll is a silent baseline. |
+| **Notifications** | toasts | Every 3 min (every 9 min while the session is idle, and at once when a turn starts after that — 1.9.7): new unread DMs, unread inbox mail, scheduling approvals waiting, tasks due today or overdue — names and subjects only, never a message body. The first poll is a silent baseline. |
 | **Idle-run nudge** | toast + band + a new turn | A run in **RUN** state with milestones remaining, idle **N minutes** (default 10) with no subagent, background shell or monitor running → a toast, a 60-second countdown in the band, then **one** "continue the run" prompt. **On by default only for runs started with `/portal-continue`** (`/portal-cockpit nudge on|off|auto|<minutes>`, or the Settings tab); after three nudges with no canon progress it pauses. This closes the documented limit that no hook can restart an idle session. |
 | **Desktop notes** | Code tab, 2.1.293 | A docked pane is about 48 columns, so milestone facts take their own line and the band stays one short line. The status line (`$.ui.status`) is **not drawn** on the Desktop surface; the cockpit and band carry the same facts there. |
 | **Compact run context** | the first message | A few lines (`portalRun`): the run, the current phase, milestones remaining, what is owed, what is stood down — added beside the canon card, never instead of it. |
+
+### When the mod reads the portal (1.9.7)
+
+1.9.6 read the whole plan every 2 minutes in every open session, around the clock — `get_proposal_detail`,
+`list_tasks`, then `list_subtasks` once per task (up to 32 portal calls, ~49 database queries for 30 tasks) —
+and that alone was most of the portal's database load. 1.9.7 shows the same cockpit, status line, band,
+notifications and wake-ups from far fewer reads:
+
+- **One subtask read per refresh.** `list_subtasks(parent_task_id, parent_task_ids=[…])` answers for every
+  task at once on a server that has the batch form (`Subtasks for N parent task(s):` then one block per
+  parent, each exactly the single answer). An older server ignores `parent_task_ids` and answers for
+  `parent_task_id` alone: that answer is kept and the other tasks are read one by one, as 1.9.6 did — so the
+  plugin works against any server, and an older one costs nothing extra. A refresh is 3 portal calls.
+- **Active vs idle.** The session is *active* while a turn runs and for 10 minutes after a prompt or a turn.
+
+| Read | Active | Idle | Also |
+|---|---|---|---|
+| Plan (proposal, tasks, subtasks) | every 2 min, skipped if read in the last minute | every 30 min | session start, `/clear` `/resume` `/branch`; `/portal-cockpit` and **Refresh**; a new run or project; ~1.5 s after a plan write (task, subtask, proposal, phase, milestone, project, `bulk`) — such write reads at least 10 s apart, and every write is followed by a read that starts after it; a turn starting, or the cockpit focused, with a plan older than 2 min; the idle-run nudge's warning |
+| Notifications | every 3 min | every 9 min | a turn starting more than 3 min after the last check |
+| Team Chat wake-up | every 45 s | every 45 s while the channel showed something new in the last 30 min, else every 90 s | — |
+| Canon status, gate list | every 10 s / 30 s | same | local only: `canon-gate.js status` / `doctor`, no portal request |
+
+Measured with the test engine's clock (`hooks/mods/tests`, 30 tasks): a refresh went from 32 portal calls to 3;
+an idle hour from 985 portal calls to 24; an active hour is 144.
 
 ### Privacy — exactly what the mod reads and writes
 
 - **Reads, local:** the canon snapshot from `node scripts/canon-gate.js status --json` (read-only) and the
   gate list from `canon-gate.js doctor` (read-only); the plugin's own `commands/*.md` frontmatter for the
   launcher; `CLAUDE_CONFIG_DIR`, `USERPROFILE` or `HOME` to find the plugin's data folder.
-- **Reads, portal:** `get_proposal_detail`, `list_tasks` and `list_subtasks` for the run's project;
+- **Reads, portal:** `get_proposal_detail`, `list_tasks` and `list_subtasks` (one batched call) for the run's project;
   `read_channel_messages` for the one watched channel; `read_dm_conversations`, `read_inbox` and
   `list_scheduling_requests` for notifications; the results of portal calls **Claude** made in the session.
 - **Writes, portal — only on your press:** `start_timer` / `stop_timer` from the timer button. Nothing else.

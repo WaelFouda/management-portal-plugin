@@ -6,6 +6,7 @@ import {
   parseCanonStatus, parseCommandFile, parseDmConversations, parseDoctor, parseInbox, parseKgInterpretation, parseMessages,
   parseProposalDetail, parseSchedulingRequests, parseTasks, parseTimerEntry, portalServersFrom, portalServersFromBreakdown,
   presetCommands, presetNameOk, runContext, safeLabel, statusLine, svgBar, svgPlan, textBar, wakePrompt,
+  parseSubtaskBatch, parseSubtasks, planTickDue, pollDue, sessionActive, watchEveryMs, notifyEveryMs,
 } from '../portal-view'
 
 const sig = (server: string) => ['get_proposal_detail', 'list_flow_connections', 'await_my_turn']
@@ -240,5 +241,53 @@ describe('the command launcher', () => {
     expect(presetNameOk('Run')).toBe(false)
     expect(presetNameOk('My run')).toBe(true)
     expect(presetNameOk('')).toBe(false)
+  })
+})
+
+// The 2026-12 backend's real answer: produced by backend/ai/tools/read_tools.py list_subtasks with
+// parent_task_ids over an in-memory database (perf/batch-subtasks), copied verbatim.
+const BATCH = [
+  'Subtasks for 3 parent task(s):',
+  '',
+  'Found 2 subtask(s) for task aaaaaaaa-1111-4111-8111-111111111111:',
+  '- [completed] Delegation bridge (priority: medium) due: 2026-10-07 | pos: 3 [id: dddddddd-0000-4000-8000-000000000001]',
+  '- [pending] Spoken progress (priority: high) | pos: 4 | nested_subtasks: 1 [id: dddddddd-0000-4000-8000-000000000002]',
+  '',
+  'Found 1 subtask(s) for task bbbbbbbb-2222-4222-8222-222222222222:',
+  '- [in_progress] Web live mode (priority: medium) | pos: 6 [id: dddddddd-0000-4000-8000-000000000003]',
+  '',
+  'No subtasks found for task cccccccc-3333-4333-8333-333333333333.',
+].join('\n')
+
+describe('1.9.7 the batched subtask answer and when the mod reads', () => {
+  test('one block per parent, each read exactly as the single answer; a single answer is not a batch', () => {
+    const m = parseSubtaskBatch(BATCH)!
+    expect([...m.keys()]).toEqual(['aaaaaaaa-1111-4111-8111-111111111111', 'bbbbbbbb-2222-4222-8222-222222222222', 'cccccccc-3333-4333-8333-333333333333'])
+    const block = BATCH.split('\n\n')[1]!
+    expect(m.get('aaaaaaaa-1111-4111-8111-111111111111')).toEqual(parseSubtasks(block).rows)
+    expect(m.get('aaaaaaaa-1111-4111-8111-111111111111')!.map((r) => r.status)).toEqual(['completed', 'pending'])
+    expect(m.get('bbbbbbbb-2222-4222-8222-222222222222')!.map((r) => r.title)).toEqual(['Web live mode'])
+    expect(m.get('cccccccc-3333-4333-8333-333333333333')).toEqual([])
+    expect(parseSubtaskBatch(BATCH.replace(/\n/g, '\r\n'))!.size).toBe(3) // CRLF too
+    expect(parseSubtaskBatch(block)).toBeNull()
+    expect(parseSubtaskBatch('No subtasks found for task cccccccc-3333-4333-8333-333333333333.')).toBeNull()
+  })
+
+  test('active = a turn running or activity in the last 10 minutes; the plan, chat and notification cadences', () => {
+    const now = 10_000_000
+    expect(sessionActive({ working: true, lastActivityAt: 0 }, now)).toBe(true)
+    expect(sessionActive({ working: false, lastActivityAt: now - 9 * 60_000 }, now)).toBe(true)
+    expect(sessionActive({ working: false, lastActivityAt: now - 11 * 60_000 }, now)).toBe(false)
+    expect(pollDue(now, 0, 60_000, 30_000)).toBe(true)
+    // Active: due at every 2-minute tick unless read within the last minute; idle: every 30 minutes.
+    expect(planTickDue(now, now - 119_500, true)).toBe(true)
+    expect(planTickDue(now, now - 30_000, true)).toBe(false)
+    expect(planTickDue(now, now - 28 * 60_000, false)).toBe(false)
+    expect(planTickDue(now, now - 30 * 60_000, false)).toBe(true)
+    expect(watchEveryMs(true, now, 0)).toBe(45_000)
+    expect(watchEveryMs(false, now, now - 10 * 60_000)).toBe(45_000)
+    expect(watchEveryMs(false, now, now - 31 * 60_000)).toBe(90_000)
+    expect(notifyEveryMs(true)).toBe(180_000)
+    expect(notifyEveryMs(false)).toBe(540_000)
   })
 })

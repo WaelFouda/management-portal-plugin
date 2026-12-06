@@ -223,6 +223,75 @@ export function parseSubtasks(text: string): { parent: string | null; rows: Subt
   return { parent: head ? (head[1] ?? null) : null, rows: parseTasks(text).map((r) => ({ status: r.status, title: r.title, id: r.id })) }
 }
 
+/**
+ * The batched list_subtasks answer (server 2026-12, `parent_task_ids`): a `Subtasks for N parent task(s):`
+ * head, then one block per parent — each exactly what list_subtasks(parent) says alone — separated by a
+ * blank line. Null when the text has no such head: an older server answered for `parent_task_id` only.
+ */
+export const SUBTASK_BATCH_HEAD = /^\s*Subtasks for \d+ parent task\(s\):/i
+export function parseSubtaskBatch(text: string): Map<string, SubtaskRow[]> | null {
+  const s = String(text || '')
+  if (!SUBTASK_BATCH_HEAD.test(s)) return null
+  const out = new Map<string, SubtaskRow[]>()
+  for (const block of s.split(/\r?\n[ \t]*\r?\n/).slice(1)) {
+    const none = /^\s*No subtasks found for task ([0-9a-f-]{36})\./i.exec(block)
+    if (none && none[1]) { out.set(none[1], []); continue }
+    const one = parseSubtasks(block)
+    if (one.parent) out.set(one.parent, one.rows)
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// 1.9.7 — how often the mod reads the portal (README "Mods": "When the mod reads the portal")
+// ---------------------------------------------------------------------------
+
+/** A turn ran, or a prompt / turn ended, this recently: the session is ACTIVE. */
+export const ACTIVE_WINDOW_MS = 10 * 60_000
+/** The plan tick (as 1.9.6) and the active cadence. */
+export const PLAN_TICK_MS = 120_000
+export const PLAN_ACTIVE_MS = 120_000
+/** An idle session refreshes its plan this rarely (1.9.6: every 2 minutes, forever). */
+export const PLAN_IDLE_MS = 30 * 60_000
+/** A refresh someone asks for by looking (a turn starts, the cockpit is focused) when the plan is older. */
+export const PLAN_LOOK_MS = 120_000
+/** After a portal write: wait this long (the write's own read-back lands first) … */
+export const PLAN_WRITE_DEBOUNCE_MS = 1500
+/** … and never start write-triggered refreshes closer together than this. */
+export const PLAN_WRITE_GAP_MS = 10_000
+/** Team Chat wake-up: 45 s (as 1.9.6) while the session is active or the channel is busy … */
+export const WATCH_EVERY_MS = 45_000
+/** … 90 s once the session is idle AND the channel has been quiet this long. */
+export const WATCH_HOT_MS = 30 * 60_000
+export const WATCH_QUIET_MS = 90_000
+/** Notifications: every 3 minutes while active (as 1.9.6), every 9 minutes while idle. */
+export const NOTIFY_EVERY_MS = 180_000
+export const NOTIFY_IDLE_MS = 540_000
+
+export function sessionActive(idle: { working: boolean; lastActivityAt: number }, now: number): boolean {
+  return Boolean(idle.working) || (idle.lastActivityAt > 0 && now - idle.lastActivityAt < ACTIVE_WINDOW_MS)
+}
+
+/** A timer ticking every `tick` ms is due when `every` has (nearly) passed since `lastAt`; never-run is due. */
+export function pollDue(now: number, lastAt: number, every: number, tick: number): boolean {
+  return !lastAt || now - lastAt >= every - tick / 2
+}
+
+/** The plan tick: every tick while active (unless something refreshed it in the last minute), every 30 min idle. */
+export function planTickDue(now: number, lastAttemptAt: number, active: boolean): boolean {
+  return pollDue(now, lastAttemptAt, active ? PLAN_ACTIVE_MS : PLAN_IDLE_MS, PLAN_TICK_MS)
+}
+
+/** Team Chat poll interval: 45 s unless the session is idle and the channel has been quiet for 30 min. */
+export function watchEveryMs(active: boolean, now: number, hotAt: number): number {
+  return active || (hotAt > 0 && now - hotAt < WATCH_HOT_MS) ? WATCH_EVERY_MS : WATCH_QUIET_MS
+}
+
+/** Notification poll interval: 3 min while active, 9 min while idle. */
+export function notifyEveryMs(active: boolean): number {
+  return active ? NOTIFY_EVERY_MS : NOTIFY_IDLE_MS
+}
+
 // ---------------------------------------------------------------------------
 // Status classes, progress and the PLAN
 // ---------------------------------------------------------------------------

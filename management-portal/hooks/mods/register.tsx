@@ -50,18 +50,25 @@ import {
   parseSchedulingRequests, parseSubtasks, parseTasks, parseTimerEntry, portalServersFrom, portalServersFromBreakdown,
   progressMark, resultText, round1, rowLine, runContext, settlePrompt, splitMcpName, statusLine, svgBar, svgPlan,
   textBar, todayOf, wakePrompt, NUDGE_GRACE_MS,
+  parseSubtaskBatch, sessionActive, pollDue, planTickDue, watchEveryMs, notifyEveryMs,
+  PLAN_TICK_MS, PLAN_LOOK_MS, PLAN_WRITE_DEBOUNCE_MS, PLAN_WRITE_GAP_MS, WATCH_EVERY_MS, NOTIFY_EVERY_MS,
   BUILTIN_PRESETS, PRESET_RUN, builtinPresets, phaseCounts, parseCommandFile, presetCommands, presetNameOk,
 } from './portal-view'
 
 const PANE = 'portal-cockpit'
+// Local only (a `node canon-gate.js status` on this machine): no portal request.
 const CANON_EVERY_MS = 10_000
-const PLAN_EVERY_MS = 120_000
-const WATCH_EVERY_MS = 45_000
-const NOTIFY_EVERY_MS = 180_000
+// The portal-reading timers (plan, Team Chat wake-up, notifications) tick at their 1.9.6 periods, but
+// since 1.9.7 each tick asks whether a read is DUE (portal-view: planTickDue, watchEveryMs,
+// notifyEveryMs): an idle session reads the plan every 30 minutes instead of every 2, notifications every
+// 9 minutes instead of 3, and a quiet channel every 90 s instead of 45. README "Mods" has the policy.
 const IDLE_EVERY_MS = 15_000
 const BG_MAX_MS = 30 * 60_000
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const PORTAL_WRITES = /^(create_|update_|add_|complete_task|delete_|reorder_|set_|start_timer|stop_timer|log_time|promote_|attach_|move_|pin_|tag_|bulk$)/
+// The writes that can move the PLAN (proposal, phases, milestones, tasks, subtasks, the project). A board
+// block or a note does not, so a 30-block board no longer re-reads the plan 30 times. `bulk` may hold any.
+const PLAN_WRITES = /task|proposal|milestone|phase|project|^bulk$/
 const CONTINUE_RE = /^\s*\/(?:management-portal:)?portal-continue\b/i
 
 const DEFAULT_PREFS: PortalPrefs = { rich: true, band: true, watch: true, notify: true, autoOpen: true, nudge: 'auto', nudgeMinutes: 10, helmosUrl: null }
@@ -95,6 +102,14 @@ let goodServer: string | null = null
 let watchBusy = false
 let notifyBusy = false
 let doctorTick = 0
+// 1.9.7: when the plan was last READ (attempted, so a failing server is not re-asked on every render),
+// the pending write-triggered refresh, when the watched channel last showed something new, and when
+// notifications were last attempted.
+let lastPlanAttemptAt = 0
+let planWriteTimer: { cancel: () => void } | null = null
+let lastWriteReadAt = 0
+let watchHotAt = 0
+let notifyAttemptAt = 0
 let autoOpened = false
 let lastContextKey = ''
 const bg = new Map<string, number>()
@@ -112,11 +127,12 @@ export const register: Register = (on) => {
     }
     void loadCommands($)
     $.clock.every(CANON_EVERY_MS, () => { void refreshCanon($) })
-    $.clock.every(PLAN_EVERY_MS, () => { void loadPlan($, null, false) })
-    $.clock.every(WATCH_EVERY_MS, () => { void pollWatch($) })
-    $.clock.every(NOTIFY_EVERY_MS, () => { void pollNotify($) })
+    $.clock.every(PLAN_TICK_MS, () => { void planTick($) })
+    $.clock.every(WATCH_EVERY_MS, () => { void watchTick($) })
+    $.clock.every(NOTIFY_EVERY_MS, () => { void notifyTick($) })
     $.clock.every(IDLE_EVERY_MS, () => { void idleTick($) })
-    $.clock.after(500, () => { void refreshCanon($).then(() => loadPlan($, null, false)).then(() => maybeAutoOpen($)) })
+    // readCanon already starts the plan read when it finds the run's project: join that read, do not queue a second.
+    $.clock.after(500, () => { void refreshCanon($).then(() => planInFlight ?? loadPlan($, null, false)).then(() => maybeAutoOpen($)) })
     $.clock.after(20_000, () => { void pollNotify($) })
     return started
   })
@@ -124,7 +140,7 @@ export const register: Register = (on) => {
   // /clear, /resume and /branch reset every $.state value and fire no session.start.
   on('classic.SessionStart', { source: ['clear', 'resume', 'fork'] }, async ($, e, next) => {
     const r = await next(e)
-    try { await loadStored($); void refreshCanon($).then(() => loadPlan($, null, false)) } catch (_) { /* convenience */ }
+    try { await loadStored($); void refreshCanon($).then(() => planInFlight ?? loadPlan($, null, false)) } catch (_) { /* convenience */ }
     return r
   }).catch(($, e, next) => next(e))
 
@@ -163,7 +179,12 @@ export const register: Register = (on) => {
   }).catch(($, e, next) => next(e))
 
   on('turn.start', async ($, e, next) => {
-    try { const now = await $.clock.now(); await update($, idleA, (i) => ({ ...i, working: true, pendingSince: 0, lastActivityAt: now })) } catch (_) { /* fine */ }
+    try {
+      const now = await $.clock.now()
+      await update($, idleA, (i) => ({ ...i, working: true, pendingSince: 0, lastActivityAt: now }))
+      // Someone is back (a prompt, a wake, a nudge): what an idle session stopped reading is read now.
+      void lookRefresh($, true)
+    } catch (_) { /* fine */ }
     return next(e)
   })
 
@@ -261,6 +282,9 @@ export const register: Register = (on) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e) as unknown as Els
     const { Box, Text, Button } = els
+    // The person has the cockpit focused: a plan older than 2 minutes is re-read (at most once per 2 min).
+    // Drawing is pure (no state write while ui.render is dispatched), so the read starts from a timer.
+    if (e.props.isFocused) { try { $.clock.after(1, () => { void lookRefresh($, false) }) } catch (_) { /* convenience */ } }
     const cols = Math.max(30, (e.props.bodyColumns || 80) - 2)
     const desktop = e.surface === 'desktop' || e.surface === 'mobile'
     const view = await read($, viewA)
@@ -926,7 +950,68 @@ async function resolveProject($: EngineInterface, explicit: string | null): Prom
   return null
 }
 
-/** Proposal → tasks → each task's subtasks. One load at a time; a write queues one more. */
+/**
+ * Every task's subtasks. ONE batched list_subtasks (parent_task_ids) on a server that has it; on an older
+ * server — which ignores parent_task_ids and answers for parent_task_id alone — that answer is kept for the
+ * first task and the rest are read one by one, four at a time, exactly as 1.9.6 did. So the batch costs an
+ * older server nothing extra, and nothing needs remembering. One that fails leaves that task without a
+ * subtask count.
+ */
+async function loadSubtasks($: EngineInterface, tasks: TaskRow[]): Promise<void> {
+  if (!tasks.length) return
+  let rest = tasks
+  try {
+    const ids = tasks.map((t) => t.id)
+    const r = await portalCall($, 'list_subtasks', { parent_task_id: ids[0], parent_task_ids: ids })
+    const batch = parseSubtaskBatch(r.text)
+    if (batch) {
+      for (const t of tasks) t.subtasks = batch.get(t.id) ?? null
+      return
+    }
+    tasks[0]!.subtasks = parseSubtasks(r.text).rows
+    rest = tasks.slice(1)
+  } catch (_) { /* fall back to one read per task, the first one included */ }
+  for (let i = 0; i < rest.length; i += 4) {
+    await Promise.all(rest.slice(i, i + 4).map(async (t) => {
+      try { t.subtasks = parseSubtasks((await portalCall($, 'list_subtasks', { parent_task_id: t.id })).text).rows } catch (_) { t.subtasks = null }
+    }))
+  }
+}
+
+/** The plan tick: due every tick while the session is active, every 30 minutes while it is idle. */
+async function planTick($: EngineInterface): Promise<void> {
+  try {
+    const now = await $.clock.now()
+    if (planTickDue(now, lastPlanAttemptAt, sessionActive(await read($, idleA), now))) await loadPlan($, null, false)
+  } catch (_) { /* a missed tick is harmless */ }
+}
+
+/** Someone is looking (a turn starts, the cockpit is focused): a plan older than PLAN_LOOK_MS is re-read;
+ *  on a turn start, notifications that an idle session read less often are read too. */
+async function lookRefresh($: EngineInterface, withNotify: boolean): Promise<void> {
+  try {
+    const now = await $.clock.now()
+    if (!planInFlight && lastPlanAttemptAt && now - lastPlanAttemptAt >= PLAN_LOOK_MS) void loadPlan($, null, false)
+    if (withNotify && notifyAttemptAt && now - notifyAttemptAt >= NOTIFY_EVERY_MS) void pollNotify($)
+  } catch (_) { /* convenience */ }
+}
+
+/** A portal write that can move the plan: one refresh ~1.5 s later (as 1.9.6), and write-triggered
+ *  refreshes at least 10 s apart, so a burst of writes is one or two reads instead of one per write.
+ *  Every write is still followed by a refresh that STARTS after it: a write that finds one pending is
+ *  read by that one. */
+async function planAfterWrite($: EngineInterface): Promise<void> {
+  if (planWriteTimer) return
+  const now = await $.clock.now()
+  const wait = Math.max(PLAN_WRITE_DEBOUNCE_MS, PLAN_WRITE_GAP_MS - (now - lastWriteReadAt))
+  planWriteTimer = $.clock.after(wait, () => {
+    planWriteTimer = null
+    void $.clock.now().then((t) => { lastWriteReadAt = t }).catch(() => { /* fine */ })
+    void loadPlan($, null, false)
+  })
+}
+
+/** Proposal → tasks → subtasks (batched). One load at a time; a write queues one more. */
 function loadPlan($: EngineInterface, explicit: string | null, asked: boolean): Promise<void> {
   if (planInFlight) { planReloadQueued = true; return planInFlight }
   planInFlight = doLoadPlan($, explicit, asked).finally(() => {
@@ -939,19 +1024,14 @@ function loadPlan($: EngineInterface, explicit: string | null, asked: boolean): 
 async function doLoadPlan($: EngineInterface, explicit: string | null, asked: boolean): Promise<void> {
   const projectId = await resolveProject($, explicit)
   if (!projectId) { await update($, cockpitA, (c) => ({ ...c, loading: false, projectId: null })); return }
+  lastPlanAttemptAt = await $.clock.now()
   await update($, cockpitA, (c) => ({ ...c, loading: true, error: null, projectId }))
   try {
     const prop = await portalCall($, 'get_proposal_detail', { project_id: projectId })
     const proposal = parseProposalDetail(prop.text)
     const tl = await portalCall($, 'list_tasks', { project_id: projectId, limit: 50 })
     const tasks: TaskRow[] = parseTasks(tl.text)
-    // Subtasks, four at a time; one that fails leaves that task without a subtask count.
-    const withId = tasks.filter((t) => t.id).slice(0, 30)
-    for (let i = 0; i < withId.length; i += 4) {
-      await Promise.all(withId.slice(i, i + 4).map(async (t) => {
-        try { t.subtasks = parseSubtasks((await portalCall($, 'list_subtasks', { parent_task_id: t.id })).text).rows } catch (_) { t.subtasks = null }
-      }))
-    }
+    await loadSubtasks($, tasks.filter((t) => t.id).slice(0, 30))
     const now = await $.clock.now()
     await update($, cockpitA, () => ({ loading: false, error: proposal ? null : 'no proposal for this project yet', projectId, proposal, tasks, server: prop.server, via: 'mcp' as const, at: now }))
     try { await $.store.set('lastProject', projectId) } catch (_) { /* fine */ }
@@ -1005,6 +1085,11 @@ async function observeResult($: EngineInterface, e: PostEvent): Promise<void> {
       const old = new Map((x.tasks || []).map((t) => [t.id, t.subtasks]))
       return { ...x, projectId: pid, tasks: tasks.map((t) => ({ ...t, subtasks: old.get(t.id) ?? null })), at: now }
     })
+  } else if (p.tool === 'list_subtasks' && parseSubtaskBatch(text)) {
+    const batch = parseSubtaskBatch(text)!
+    if (c.tasks && c.tasks.some((t) => batch.has(t.id))) {
+      await update($, cockpitA, (x) => ({ ...x, tasks: (x.tasks || []).map((t) => (batch.has(t.id) ? { ...t, subtasks: batch.get(t.id)! } : t)) }))
+    }
   } else if (p.tool === 'list_subtasks') {
     const sub = parseSubtasks(text)
     const parent = sub.parent || (typeof input.parent_task_id === 'string' ? input.parent_task_id : null)
@@ -1031,9 +1116,9 @@ async function observeResult($: EngineInterface, e: PostEvent): Promise<void> {
     const t = await read($, timerA)
     if (t && t.entryId && input.entry_id === t.entryId) await saveTimer($, null)
   }
-  // A write moves the plan: reload it (debounced by the single-flight loader) and the canon.
+  // A write moves the plan: reload it (debounced, see planAfterWrite) and the canon (local).
   if (PORTAL_WRITES.test(p.tool)) {
-    $.clock.after(1500, () => { void loadPlan($, null, false) })
+    if (PLAN_WRITES.test(p.tool)) await planAfterWrite($)
     $.clock.after(400, () => { void refreshCanon($) })
   }
 }
@@ -1078,8 +1163,22 @@ async function rememberWatch($: EngineInterface, channelId: string, agent: strin
   const cur = await read($, watchA)
   if (cur && cur.channelId === channelId && cur.agent === agent) return
   const w: PortalWatch = { channelId, agent, since: null, seen: [], lastPollAt: 0, lastError: null }
+  watchHotAt = await $.clock.now()
   await update($, watchA, () => w)
   try { await $.store.set('watch', w) } catch (_) { /* the session value still applies */ }
+}
+
+/** The Team Chat tick: every 45 s, except every 90 s while the session is idle AND the channel has shown
+ *  nothing new for 30 minutes. A watch carried over from an earlier session counts as busy at first. */
+async function watchTick($: EngineInterface): Promise<void> {
+  try {
+    const w = await read($, watchA)
+    if (!w) return
+    const now = await $.clock.now()
+    if (!watchHotAt) watchHotAt = now
+    if (!pollDue(now, w.lastPollAt, watchEveryMs(sessionActive(await read($, idleA), now), now, watchHotAt), WATCH_EVERY_MS)) return
+  } catch (_) { /* poll as before */ }
+  await pollWatch($)
 }
 
 /** Team Chat wake-up. The first poll of a watch only sets the baseline, so history never wakes. */
@@ -1103,6 +1202,7 @@ async function pollWatch($: EngineInterface): Promise<void> {
       seen.add(m.id)
       if (!baseline && !wake && addresses(m, w.agent)) wake = m
     }
+    if (!baseline && seen.size > w.seen.length) watchHotAt = await $.clock.now()
     const newest = msgs.length ? msgs[msgs.length - 1]!.at : w.since
     const nw: PortalWatch = { ...w, since: newest || w.since || '1970-01-01 00:00:00', seen: [...seen].slice(-200), lastPollAt: await $.clock.now(), lastError: null }
     await update($, watchA, () => nw)
@@ -1119,6 +1219,16 @@ async function pollWatch($: EngineInterface): Promise<void> {
   }
 }
 
+/** The notification tick: every 3 minutes while the session is active, every 9 minutes while it is idle
+ *  (a turn starting reads at once what an idle session skipped: lookRefresh). */
+async function notifyTick($: EngineInterface): Promise<void> {
+  try {
+    const now = await $.clock.now()
+    if (!pollDue(now, notifyAttemptAt, notifyEveryMs(sessionActive(await read($, idleA), now)), NOTIFY_EVERY_MS)) return
+  } catch (_) { /* poll as before */ }
+  await pollNotify($)
+}
+
 /** Notifications: new unread DMs, unread inbox mail, approvals waiting, tasks due. Toasts carry
  *  labels only (a sender's name, a subject) — never a message body. The first poll ever is a
  *  silent baseline, so a backlog never floods the screen. */
@@ -1128,6 +1238,7 @@ async function pollNotify($: EngineInterface): Promise<void> {
   notifyBusy = true
   try {
     const now = await $.clock.now()
+    notifyAttemptAt = now
     const safe = async (tool: string, args: Record<string, unknown>) => { try { return (await portalCall($, tool, args)).text } catch (_) { return '' } }
     const dmText = await safe('read_dm_conversations', {})
     if (!dmText && !goodServer) throw new Error('no portal server reached yet')
@@ -1175,6 +1286,8 @@ async function idleTick($: EngineInterface): Promise<void> {
     const plan = planOf(await read($, cockpitA), now)
     const verdict = nudgeDecision({ now, prefs, idle, canon: s, plan, busy: await backgroundBusy($), progressMark: progressMark(s, plan) })
     if (verdict.act === 'warn') {
+      // The nudge names the plan: an idle session read it up to 30 minutes ago, so read it again first.
+      if (!planInFlight && now - lastPlanAttemptAt >= PLAN_LOOK_MS) void loadPlan($, null, false)
       await update($, idleA, (i) => ({ ...i, pendingSince: now }))
       $.ui.toast(`Portal run idle ${prefs.nudgeMinutes} min — Claude continues it in 60s. "Not now" in the band cancels.`, { timeoutMs: 10_000 })
     } else if (verdict.act === 'nudge') {
