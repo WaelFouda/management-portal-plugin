@@ -3,6 +3,49 @@
 Releases before 1.8.0 are described in the commit history (`plugin vX.Y.Z: …`) and in the
 "Known failure modes" section of [`management-portal/README.md`](management-portal/README.md).
 
+## 1.9.7 — 2026-12-06
+
+### The mod reads the portal far less, and shows the same thing
+
+**Why.** On 2026-12-06 the production database froze from memory exhaustion. The request logs for the day before
+showed ~475k `tasks?…parent_id=eq.X` reads a day, flat around the clock, all from MCP: the mod's plan refresh. Every
+open session with the mod loaded ran `get_proposal_detail`, `list_tasks` and then `list_subtasks` once per task
+every 2 minutes, idle or not — 32 portal calls and ~49 database queries per refresh for a 30-task project.
+
+- **One subtask read per refresh** (`hooks/mods/register.tsx` `loadSubtasks`, `portal-view.ts` `parseSubtaskBatch`).
+  The mod calls `list_subtasks(parent_task_id: <first>, parent_task_ids: [<all>])`. A server with the batch form
+  (backend `perf/batch-subtasks`) answers `Subtasks for N parent task(s):` and one block per parent, each exactly
+  the single answer. An older server ignores `parent_task_ids` and answers for `parent_task_id`: that answer is
+  kept and the other tasks are read one by one as before, so the mod works against any server and an older one
+  costs no extra call. An error falls back to one read per task. A batch answer Claude itself reads also fills
+  the cockpit.
+- **Read when it is needed** (README *When the mod reads the portal*). Active = a turn running, or a prompt or
+  turn in the last 10 minutes.
+  - Plan: every 2 min while active (skipped if read in the last minute), every **30 min** while idle; at session
+    start, `/clear` `/resume` `/branch`, `/portal-cockpit`, Refresh, a new run or project; ~1.5 s after a plan
+    write — tasks, subtasks, proposal, phases, milestones, project, `bulk`; a board block or a note no longer
+    re-reads the plan — with write-triggered reads at least 10 s apart (every write is still followed by a read
+    that starts after it); when a turn starts or the cockpit is focused with a plan older than 2 min; before the
+    idle-run nudge warns. The start-up read is no longer done twice when a run is declared.
+  - Notifications: every 3 min while active (as before), every **9 min** while idle, and at once when a turn
+    starts more than 3 min after the last check.
+  - Team Chat wake-up: every 45 s (as before), **90 s** only while the session is idle and the channel has
+    shown nothing new for 30 minutes; a new message makes it 45 s again. It still wakes the session.
+  - Canon status (10 s) and the gate list are local `canon-gate.js` runs, no portal request: unchanged.
+- **Measured** with the test engine's clock (30 tasks): a refresh 32 → 3 portal calls; an idle hour 985 → 24
+  portal calls; an active hour 144. With the batch server, a 30-task refresh is 6 database queries instead of 49.
+- **The inbox monitor** (`scripts/xsession-monitor.js`) is unchanged: it already backs off 5 → 60 s on errors and
+  429s, pauses 15 s while mail waits and 5 s after an answer that did not long-poll. The `session_mail` load
+  came from the server checking every second inside each 25 s wait; that is fixed on the server (backend
+  `perf/batch-subtasks`: a send wakes the wait at once, the fallback check backs off to 5 s, 26 → 8 queries per
+  idle wait).
+- **Tests:** `claude plugin test` 45 → 57 (batched read; older server; failing batch; a batch Claude read;
+  refresh on write, coalesced bursts, board writes; idle vs active cadence; a turn start and a focused cockpit;
+  the nudge; idle notifications still toasting; Team Chat quiet cadence still waking). `canon-gate.js selftest`
+  and `xsession-selftest.js` unchanged and green.
+- **Release order:** the backend first (the batch form), then this plugin. Against a backend without it, 1.9.7
+  reads subtasks one by one as 1.9.6 did, and every other saving still applies.
+
 ## 1.9.6 — 2026-10-30
 
 ### Cross-session messaging — the loop guard could never trip
